@@ -497,23 +497,40 @@ function extractMirrors(html) {
   var seen = {};
   var add = function (rawUrl, rawLabel) {
     var url = absUrl(rawUrl, SITE_BASE);
-    if (!url || seen[url]) return;
+    if (!url) return;
+    var key = url.replace(/^http:\/\//i, 'https://').replace(/\/\/www\./i, '//').replace(/\.html$/i, '').replace(/\/+$/, '').toLowerCase();
+    if (seen[key]) return;
     var label = String(rawLabel || '').trim().toLowerCase();
     var kind = null;
-    if (/sendvid/.test(label) || /sendvid\./i.test(url)) kind = 'sendvid';
-    else if (/vidhide/.test(label) || /vidhide|callistanise|earnvids|smoothpre|movearnpre|dhtpre/i.test(url)) kind = 'vidhide';
+    if (/mp4upload/.test(label) || /mp4upload\.com/i.test(url)) {
+      if (!/\/embed-/i.test(url)) return;
+      kind = 'mp4upload';
+    } else if (/sendvid/.test(label) || /sendvid\./i.test(url)) {
+      kind = 'sendvid';
+    } else if (/vidhide/.test(label) || /vidhide|callistanise|earnvids|smoothpre|movearnpre|dhtpre/i.test(url)) {
+      kind = 'vidhide';
+    }
     if (!kind) return;
-    seen[url] = true;
+    seen[key] = true;
     mirrors.push({ kind: kind, url: url });
   };
 
-  var re = /insertIframe\(\s*['"]([^'"]+)['"]\s*\)[^>]*>\s*([^<]*)</gi;
+  var re = /insertIframe\(\s*['"]([^'"]+)['"]\s*\)[^>]*>\s*([^<]*)/gi;
   var m;
   while ((m = re.exec(html)) !== null) {
     add(m[1], m[2]);
   }
   var auto = String(html).match(/theURLFromAutoSources\s*=\s*['"]([^'"]+)['"]/i);
   if (auto && auto[1]) add(auto[1], '');
+  var mp4Re = /https?:\/\/(?:www\.)?mp4upload\.com\/embed-[a-z0-9]+(?:\.html)?/gi;
+  var mm;
+  while ((mm = mp4Re.exec(String(html))) !== null) {
+    add(mm[0], 'mp4upload');
+  }
+  var order = { mp4upload: 0, sendvid: 1, vidhide: 2 };
+  mirrors.sort(function (a, b) {
+    return (order[a.kind] !== undefined ? order[a.kind] : 9) - (order[b.kind] !== undefined ? order[b.kind] : 9);
+  });
   return mirrors;
 }
 
@@ -640,6 +657,29 @@ function resolveVidhide(embedUrl, metaLabel) {
   }).catch(function () { return []; });
 }
 
+function resolveMp4upload(embedUrl, metaLabel) {
+  var u = String(embedUrl || '').replace(/^http:\/\//i, 'https://');
+  if (!/\/embed-/i.test(u)) return Promise.resolve([]);
+  return httpGet(u, { headers: { 'User-Agent': UA, 'Referer': SITE_BASE + '/' } }, 4500).then(function (res) {
+    if (!res.ok || !res.text) return [];
+    var html = res.text;
+    if (/video removed|file was deleted|<title>\s*video removed/i.test(html)) return [];
+    var m = html.match(/https?:\/\/[a-z0-9.-]*mp4upload\.com(?::\d+)?\/d\/[^\s"'<>\\]+\.mp4[^\s"'<>\\]*/i);
+    if (!m) m = html.match(/src\s*:\s*['"](https?:\/\/[^'"]+\.mp4[^'"]*)['"]/i);
+    if (!m) return [];
+    var mp4Url = decodeHtml(m[1] || m[0]).trim();
+    if (!mp4Url) return [];
+    return [{
+      name: 'Manga-Kids • MP4Upload',
+      title: 'MP4Upload (MP4)' + (metaLabel ? ' • ' + metaLabel : ''),
+      url: mp4Url,
+      quality: 'Auto',
+      type: 'mp4',
+      headers: { 'User-Agent': UA, 'Referer': 'https://www.mp4upload.com/' }
+    }];
+  }).catch(function () { return []; });
+}
+
 function resolvePostStreams(postUrl, metaLabel, deadlineTs) {
   var epMs = clampBudget(deadlineTs, 5000);
   if (epMs < 400) return Promise.resolve([]);
@@ -651,22 +691,35 @@ function resolvePostStreams(postUrl, metaLabel, deadlineTs) {
     var mMs = clampBudget(deadlineTs, 4500);
     if (mMs < 400) return [];
     return new Promise(function (resolve) {
-      var out = [], seen = {}, left = mirrors.length, done = false;
+      var out = [], seen = {}, left = mirrors.length, done = false, vidhideKept = false;
       var finish = function () {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        out.sort(function (a, b) { return (a.type === 'mp4' ? 0 : 1) - (b.type === 'mp4' ? 0 : 1); });
+        var rank = function (item) {
+          var t = String((item && item.title) || '').toLowerCase();
+          if (t.indexOf('mp4upload') !== -1) return 0;
+          if (item && item.type === 'mp4') return 1;
+          return 2;
+        };
+        out.sort(function (a, b) { return rank(a) - rank(b); });
         resolve(out);
       };
       var timer = setTimeout(finish, mMs);
       mirrors.forEach(function (mr) {
-        var p = mr.kind === 'sendvid' ? resolveSendvid(mr.url, metaLabel)
+        var p = mr.kind === 'mp4upload' ? resolveMp4upload(mr.url, metaLabel)
+              : mr.kind === 'sendvid' ? resolveSendvid(mr.url, metaLabel)
               : mr.kind === 'vidhide' ? resolveVidhide(mr.url, metaLabel)
               : Promise.resolve([]);
         p.then(function (g) {
-          for (var k = 0; k < (g ? g.length : 0); k++) {
-            if (g[k] && g[k].url && !seen[g[k].url]) { seen[g[k].url] = true; out.push(g[k]); }
+          var list = g || [];
+          if (mr.kind === 'vidhide') {
+            if (vidhideKept) return;
+            list = list.slice(0, 1);
+            if (list.length) vidhideKept = true;
+          }
+          for (var k = 0; k < list.length; k++) {
+            if (list[k] && list[k].url && !seen[list[k].url]) { seen[list[k].url] = true; out.push(list[k]); }
           }
         }).catch(function () {}).then(function () { if (--left <= 0) finish(); });
       });
