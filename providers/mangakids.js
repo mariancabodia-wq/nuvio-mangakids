@@ -274,10 +274,23 @@ function resolveMetadata(tmdbId, mediaType, seasonNum) {
       return chainPromise.then(function (chain) {
         var baseTitles = collectTitles(root);
         var seasonTitles = chain.length > 1 ? collectTitles(chain[chain.length - 1]) : [];
-        var extraIds = ids.slice(1, 3);
+        if (mediaType !== 'tv' || seasonNum === 1 || chain.length >= seasonNum) {
+          return {
+            displayTitle: (root.title && (root.title.english || root.title.romaji)) || '',
+            baseTitles: baseTitles,
+            seasonTitles: seasonTitles
+          };
+        }
+        var extraIds = ids.slice(1, 5);
         return Promise.all(extraIds.map(getAnilistNode)).then(function (extras) {
           for (var i = 0; i < extras.length; i++) {
-            if (extras[i]) seasonTitles = seasonTitles.concat(collectTitles(extras[i]));
+            if (!extras[i]) continue;
+            var et = collectTitles(extras[i]);
+            var ok = false;
+            for (var j = 0; j < et.length; j++) {
+              if (parseSeasonSegment(et[j]).season === seasonNum) { ok = true; break; }
+            }
+            if (ok) seasonTitles = seasonTitles.concat(et);
           }
           return {
             displayTitle: (root.title && (root.title.english || root.title.romaji)) || '',
@@ -345,8 +358,12 @@ function scoreCategory(cat, meta, mediaType, seasonNum) {
   }
   for (i = 0; i < meta.seasonTitles.length; i++) {
     parsed = parseSeasonSegment(meta.seasonTitles[i]);
-    if (parsed.fullNorm) seasonNorms[parsed.fullNorm] = true;
-    if (parsed.baseNorm) seasonNorms[parsed.baseNorm] = true;
+    if (parsed.fullNorm && !baseNorms[parsed.fullNorm] && (parsed.season === null || parsed.season === seasonNum)) {
+      seasonNorms[parsed.fullNorm] = true;
+    }
+    if (parsed.baseNorm && parsed.season === null && !baseNorms[parsed.baseNorm]) {
+      seasonNorms[parsed.baseNorm] = true;
+    }
   }
 
   var best = -999;
@@ -379,7 +396,8 @@ function scoreCategory(cat, meta, mediaType, seasonNum) {
       else if (seg.season !== null) score -= 40;
     } else {
       if (seg.isSpecial) score -= 25;
-      if (seasonNum > 1 && seasonNorms[seg.fullNorm]) score += 5;
+      if (seg.season !== null && seg.season !== seasonNum) score -= 60;
+      else if (seasonNum > 1 && seasonNorms[seg.fullNorm]) score += 5;
       else if (catSeason === seasonNum) score += 15;
       else score -= 50;
     }
