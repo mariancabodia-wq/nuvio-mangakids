@@ -66,7 +66,11 @@ function absUrl(raw, origin) {
   if (!u) return '';
   if (/^\/\//.test(u)) return 'https:' + u;
   if (/^https?:\/\//i.test(u)) return u;
-  if (u.charAt(0) === '/' && origin) return function clampBudget(deadlineTs, maxMs) {
+  if (u.charAt(0) === '/' && origin) return origin + u;
+  return u;
+}
+
+function clampBudget(deadlineTs, maxMs) {
   if (!deadlineTs) return maxMs;
   var left = deadlineTs - Date.now();
   return left < maxMs ? left : maxMs;
@@ -76,16 +80,16 @@ function httpGet(url, opts, timeoutMs) {
   opts = opts || {};
   timeoutMs = Math.max(500, timeoutMs || TIMEOUT_MS);
   return new Promise(function (resolve, reject) {
-    if (typeof fetch !== 'function') return reject(new Error('fetch is not available'));
+    if (typeof fetch !== 'function') return reject(new Error('fetch unavailable'));
     var settled = false;
     var timer = setTimeout(function () {
       if (settled) return;
       settled = true;
-      reject(makeErr('TIMEOUT', 'Request timed out: ' + url));
+      reject(makeErr('TIMEOUT', 'Timed out: ' + url));
     }, timeoutMs);
     var req = { method: opts.method || 'GET', headers: opts.headers || { 'User-Agent': UA } };
     if (opts.body !== undefined) req.body = opts.body;
-    fetch(url, req).then(function (res) {
+    Promise.resolve().then(function () { return fetch(url, req); }).then(function (res) {
       if (!res) throw new Error('Empty response');
       if (settled) return;
       return res.text().then(function (text) {
@@ -102,7 +106,6 @@ function httpGet(url, opts, timeoutMs) {
     });
   });
 }
-
 
 function checkSiteBlock(res) {
   if (isGeoBlocked(res.text)) {

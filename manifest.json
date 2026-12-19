@@ -1,14 +1,14 @@
 {
   "manifestVersion": 1,
   "name": "Manga-Kids (RO)",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Romanian-subtitled anime from manga-kids.com (requires Romanian VPN)",
   "providers": [
     {
       "id": "mangakids",
       "name": "Manga-Kids",
       "description": "Manga-Kids RoSub (sendvid + vidhide; requires Romanian VPN)",
-      "version": "1.0.0",
+      "version": "1.0.3",
       "author": "Personal",
       "supportedTypes": [
         "movie",
@@ -41,7 +41,7 @@
       "id": "mangakids",
       "name": "Manga-Kids",
       "description": "Manga-Kids RoSub (sendvid + vidhide; requires Romanian VPN)",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "author": "Personal",
       "supportedTypes": [
         "movie",
