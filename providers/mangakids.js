@@ -7,8 +7,8 @@
 var SITE_BASE = 'https://manga-kids.com';
 var WP_BASE = SITE_BASE + '/wp-json/wp/v2';
 var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-var TIMEOUT_MS = 6000;
-var HARD_BUDGET_MS = 12500;
+var TIMEOUT_MS = 4500;
+var HARD_BUDGET_MS = 10500;
 
 var _armCache = {};
 var _alCache = {};
@@ -515,18 +515,27 @@ function extractMirrors(html) {
     mirrors.push({ kind: kind, url: url });
   };
 
+  var src = String(html || '');
   var re = /insertIframe\(\s*['"]([^'"]+)['"]\s*\)[^>]*>\s*([^<]*)/gi;
   var m;
-  while ((m = re.exec(html)) !== null) {
-    add(m[1], m[2]);
-  }
-  var auto = String(html).match(/theURLFromAutoSources\s*=\s*['"]([^'"]+)['"]/i);
+  while ((m = re.exec(src)) !== null) add(m[1], m[2]);
+  var auto = src.match(/theURLFromAutoSources\s*=\s*['"]([^'"]+)['"]/i);
   if (auto && auto[1]) add(auto[1], '');
   var mp4Re = /https?:\/\/(?:www\.)?mp4upload\.com\/embed-[a-z0-9]+(?:\.html)?/gi;
   var mm;
-  while ((mm = mp4Re.exec(String(html))) !== null) {
-    add(mm[0], 'mp4upload');
+  while ((mm = mp4Re.exec(src)) !== null) add(mm[0], 'mp4upload');
+  var svRe = /https?:\/\/(?:www\.)?sendvid\.com\/(?:embed\/)?([a-z0-9_-]+)/gi;
+  var svSkip = /^(?:upload|video|static|images|assets|js|css|login|register|signup|faq|terms|dmca|privacy|contact|about|api)$/i;
+  var sm;
+  while ((sm = svRe.exec(src)) !== null) {
+    if (sm[1] && !svSkip.test(sm[1])) {
+      var svUrl = /\/embed\//i.test(sm[0]) ? sm[0] : 'https://sendvid.com/embed/' + sm[1];
+      add(svUrl, 'sendvid');
+    }
   }
+  var vhRe = /https?:\/\/(?:[a-z0-9-]+\.)?(?:vidhide[a-z0-9-]*|callistanise|earnvids|smoothpre|movearnpre|dhtpre)\.[a-z.]+\/(?:embed|e|v|f|d)\/[a-z0-9_-]+/gi;
+  var vm;
+  while ((vm = vhRe.exec(src)) !== null) add(vm[0], 'vidhide');
   var order = { mp4upload: 0, sendvid: 1, vidhide: 2 };
   mirrors.sort(function (a, b) {
     return (order[a.kind] !== undefined ? order[a.kind] : 9) - (order[b.kind] !== undefined ? order[b.kind] : 9);
@@ -680,48 +689,148 @@ function resolveMp4upload(embedUrl, metaLabel) {
   }).catch(function () { return []; });
 }
 
-function resolvePostStreams(postUrl, metaLabel, deadlineTs) {
-  var epMs = clampBudget(deadlineTs, 5000);
-  if (epMs < 400) return Promise.resolve([]);
+var META_CACHE = {};
+var CAT_CACHE = {};
+var META_TTL_MS = 30 * 60 * 1000;
+var CAT_TTL_MS = 15 * 60 * 1000;
+
+function getCached(cache, key, ttlMs) {
+  var hit = cache[key];
+  return (hit && Date.now() - hit.ts < ttlMs) ? hit.val : undefined;
+}
+
+function setCached(cache, key, val) {
+  var keys = Object.keys(cache);
+  if (keys.length >= 30) delete cache[keys[0]];
+  cache[key] = { ts: Date.now(), val: val };
+  return val;
+}
+
+function classifyErr(err) {
+  var code = String((err && err.code) || '').toUpperCase();
+  var msg = String((err && err.message) || err || '').toLowerCase();
+  if (code === 'GEO_BLOCKED' || /geo[- ]?block|romanian vpn/.test(msg)) return 'VPN';
+  if (code === 'CF_BLOCKED' || /cloudflare|challenge/.test(msg)) return 'CF';
+  if (code === 'TIMEOUT' || /timed out|fetch failed|network|econn|enotfound|http 403|http 451/.test(msg)) return 'VPN';
+  return 'EMPTY';
+}
+
+function makeInfoCard(reason) {
+  if (reason === 'VPN') {
+    return {
+      name: '🔒 Romanian VPN required',
+      title: '🔒 Romanian VPN required — enable RO VPN and retry',
+      url: SITE_BASE + '/',
+      quality: 'Enable RO VPN & retry'
+    };
+  }
+  if (reason === 'CF') {
+    return {
+      name: '🛡️ Blocked by Cloudflare',
+      title: '🛡️ Manga-Kids returned a Cloudflare challenge — retry shortly',
+      url: SITE_BASE + '/',
+      quality: 'Retry in a moment'
+    };
+  }
+  return {
+    name: '❌ No streams found',
+    title: '❌ No streams found on Manga-Kids — check episode or RO VPN',
+    url: SITE_BASE + '/',
+    quality: 'Not found (or check RO VPN)'
+  };
+}
+
+function fetchPostFullHtml(postUrl, deadlineTs) {
+  var epMs = clampBudget(deadlineTs, 4500);
+  if (epMs < 400) return Promise.resolve({ html: '', fromApi: false });
   return httpGet(postUrl, { headers: { 'User-Agent': UA, 'Referer': SITE_BASE + '/' } }, epMs).then(function (res) {
     checkSiteBlock(res);
-    if (!res.ok) return [];
-    var mirrors = extractMirrors(res.text);
-    if (!mirrors.length) return [];
-    var mMs = clampBudget(deadlineTs, 4500);
-    if (mMs < 400) return [];
-    return new Promise(function (resolve) {
-      var out = [], seen = {}, left = mirrors.length, done = false, vidhideKept = false;
-      var finish = function () {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        var rank = function (item) {
-          var t = String((item && item.title) || '').toLowerCase();
-          if (t.indexOf('mp4upload') !== -1) return 0;
-          if (item && item.type === 'mp4') return 1;
-          return 2;
-        };
-        out.sort(function (a, b) { return rank(a) - rank(b); });
-        resolve(out);
+    if (!res.ok) return { html: '', fromApi: false };
+    return { html: res.text || '', fromApi: false };
+  });
+}
+
+function fetchPostHtmlFast(postUrl, postId, deadlineTs) {
+  if (postId) {
+    var apiMs = clampBudget(deadlineTs, 3500);
+    if (apiMs >= 400) {
+      var apiUrl = SITE_BASE + '/wp-json/wp/v2/posts/' + encodeURIComponent(String(postId)) + '?_fields=content';
+      return httpGet(apiUrl, { headers: { 'User-Agent': UA, 'Referer': SITE_BASE + '/' } }, apiMs).then(function (res) {
+        checkSiteBlock(res);
+        if (res.ok && res.text) {
+          try {
+            var j = JSON.parse(res.text);
+            var rendered = j && j.content && j.content.rendered;
+            if (rendered && typeof rendered === 'string') return { html: rendered, fromApi: true };
+          } catch (e) {}
+        }
+        return fetchPostFullHtml(postUrl, deadlineTs);
+      }).catch(function (err) {
+        if (err && (err.code === 'GEO_BLOCKED' || err.code === 'CF_BLOCKED')) throw err;
+        return fetchPostFullHtml(postUrl, deadlineTs);
+      });
+    }
+  }
+  return fetchPostFullHtml(postUrl, deadlineTs);
+}
+
+function resolveMirrorsFromHtml(html, metaLabel, deadlineTs) {
+  var mirrors = extractMirrors(html);
+  if (!mirrors.length) return Promise.resolve([]);
+  var mMs = clampBudget(deadlineTs, 4000);
+  if (mMs < 400) return Promise.resolve([]);
+  return new Promise(function (resolve) {
+    var out = [], seen = {}, left = mirrors.length, done = false, vidhideKept = false, graceTimer = null;
+    var finish = function () {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      var rank = function (item) {
+        var t = String((item && item.title) || '').toLowerCase();
+        if (t.indexOf('mp4upload') !== -1) return 0;
+        if (item && item.type === 'mp4') return 1;
+        return 2;
       };
-      var timer = setTimeout(finish, mMs);
-      mirrors.forEach(function (mr) {
-        var p = mr.kind === 'mp4upload' ? resolveMp4upload(mr.url, metaLabel)
-              : mr.kind === 'sendvid' ? resolveSendvid(mr.url, metaLabel)
-              : mr.kind === 'vidhide' ? resolveVidhide(mr.url, metaLabel)
-              : Promise.resolve([]);
-        p.then(function (g) {
-          var list = g || [];
-          if (mr.kind === 'vidhide') {
-            if (vidhideKept) return;
-            list = list.slice(0, 1);
-            if (list.length) vidhideKept = true;
+      out.sort(function (a, b) { return rank(a) - rank(b); });
+      resolve(out);
+    };
+    var timer = setTimeout(finish, mMs);
+    mirrors.forEach(function (mr) {
+      var p = mr.kind === 'mp4upload' ? resolveMp4upload(mr.url, metaLabel)
+            : mr.kind === 'sendvid' ? resolveSendvid(mr.url, metaLabel)
+            : mr.kind === 'vidhide' ? resolveVidhide(mr.url, metaLabel)
+            : Promise.resolve([]);
+      p.then(function (g) {
+        var list = g || [];
+        if (mr.kind === 'vidhide') {
+          if (vidhideKept) return;
+          list = list.slice(0, 1);
+          if (list.length) vidhideKept = true;
+        }
+        var added = 0;
+        for (var k = 0; k < list.length; k++) {
+          if (list[k] && list[k].url && !seen[list[k].url]) {
+            seen[list[k].url] = true;
+            out.push(list[k]);
+            added++;
           }
-          for (var k = 0; k < list.length; k++) {
-            if (list[k] && list[k].url && !seen[list[k].url]) { seen[list[k].url] = true; out.push(list[k]); }
-          }
-        }).catch(function () {}).then(function () { if (--left <= 0) finish(); });
+        }
+        if (mr.kind === 'mp4upload' && added > 0 && !graceTimer && !done) {
+          graceTimer = setTimeout(finish, 400);
+        }
+      }).catch(function () {}).then(function () { if (--left <= 0) finish(); });
+    });
+  });
+}
+
+function resolvePostStreams(postUrl, metaLabel, deadlineTs, postId) {
+  return fetchPostHtmlFast(postUrl, postId, deadlineTs).then(function (got) {
+    if (!got || !got.html) return [];
+    return resolveMirrorsFromHtml(got.html, metaLabel, deadlineTs).then(function (streams) {
+      if (streams.length || !got.fromApi || clampBudget(deadlineTs, 4000) < 900) return streams;
+      return fetchPostFullHtml(postUrl, deadlineTs).then(function (full) {
+        return (full && full.html) ? resolveMirrorsFromHtml(full.html, metaLabel, deadlineTs) : [];
       });
     });
   });
@@ -729,7 +838,7 @@ function resolvePostStreams(postUrl, metaLabel, deadlineTs) {
 
 function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
   var id = String(tmdbId || '').trim();
-  if (!id) return Promise.resolve([]);
+  if (!id) return Promise.resolve([makeInfoCard('EMPTY')]);
   var type = String(mediaType || 'tv').toLowerCase() === 'movie' ? 'movie' : 'tv';
   var season = Math.max(1, parseInt(seasonNum, 10) || 1);
   var ep = Math.max(1, parseInt(episodeNum, 10) || 1);
@@ -737,15 +846,28 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
 
   return new Promise(function (resolve) {
     var done = false;
-    var finish = function (val) { if (done) return; done = true; clearTimeout(guard); resolve(val || []); };
+    var lastErr = null;
+    var finish = function (val) { if (done) return; done = true; clearTimeout(guard); resolve(val && val.length ? val : [makeInfoCard(lastErr ? classifyErr(lastErr) : 'EMPTY')]); };
     var guard = setTimeout(function () {
       console.warn('[Manga-Kids] Budget exceeded (' + HARD_BUDGET_MS + 'ms)');
-      finish([]);
+      if (!lastErr) lastErr = makeErr('TIMEOUT', 'Timed out');
+      finish([makeInfoCard('VPN')]);
     }, HARD_BUDGET_MS);
 
-    resolveMetadata(id, type, season).then(function (meta) {
+    var metaKey = id + ':' + type + ':' + season;
+    var cachedMeta = getCached(META_CACHE, metaKey, META_TTL_MS);
+    var metaP = cachedMeta ? Promise.resolve(cachedMeta) : resolveMetadata(id, type, season).then(function (m) {
+      return m ? setCached(META_CACHE, metaKey, m) : null;
+    });
+
+    metaP.then(function (meta) {
       if (!meta || done) return [];
-      return findBestCategories(meta, type, season).then(function (cats) {
+      var catKey = (meta.displayTitle || '') + ':' + type + ':' + season + ':' + id;
+      var cachedCats = getCached(CAT_CACHE, catKey, CAT_TTL_MS);
+      var catsP = cachedCats ? Promise.resolve(cachedCats) : findBestCategories(meta, type, season).then(function (c) {
+        return (c && c.length) ? setCached(CAT_CACHE, catKey, c) : [];
+      });
+      return catsP.then(function (cats) {
         if (!cats.length || done) return [];
         var tryCat = function (idx) {
           if (idx >= cats.length || done || Date.now() >= softDeadline - 400) return Promise.resolve([]);
@@ -753,14 +875,21 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
             if (!post || !post.link || done) return tryCat(idx + 1);
             var label = type === 'movie' ? (meta.displayTitle || 'Movie')
               : ((meta.displayTitle || 'Anime') + ' • S' + (season < 10 ? '0' + season : season) + 'E' + (ep < 10 ? '0' + ep : ep));
-            return resolvePostStreams(post.link, label, softDeadline).then(function (streams) {
+            return resolvePostStreams(post.link, label, softDeadline, post.id).then(function (streams) {
               return streams.length ? streams : tryCat(idx + 1);
+            }).catch(function (err) {
+              lastErr = err;
+              return tryCat(idx + 1);
             });
+          }).catch(function (err) {
+            lastErr = err;
+            return tryCat(idx + 1);
           });
         };
         return tryCat(0);
       });
     }).then(finish).catch(function (err) {
+      lastErr = err;
       console.warn('[Manga-Kids] ' + ((err && err.message) || err));
       finish([]);
     });
