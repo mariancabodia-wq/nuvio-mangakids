@@ -8,7 +8,7 @@ var SITE_BASE = 'https://manga-kids.com';
 var WP_BASE = SITE_BASE + '/wp-json/wp/v2';
 var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 var TIMEOUT_MS = 4500;
-var HARD_BUDGET_MS = 10500;
+var HARD_BUDGET_MS = 11500;
 
 var _armCache = {};
 var _alCache = {};
@@ -431,10 +431,34 @@ function findBestCategories(meta, mediaType, seasonNum) {
 }
 
 function parseEpisodeNumber(text) {
-  var s = decodeHtml(text || '');
-  var m = s.match(/(?:episodul|episode|\bep)\s*\.?\s*[-_ ]*0*(\d+)(?!\d)/i)
-       || s.match(/episodul-0*(\d+)(?!\d)/i);
-  return m ? parseInt(m[1], 10) : null;
+  var s = decodeHtml(text || '').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  var m = s.match(/(?:episodul|episode|\bep)\s*\.?\s*[-_ ]*0*(\d{1,4})(?!\d)/i)
+       || s.match(/episodul-0*(\d{1,4})(?!\d)/i);
+  if (m) return parseInt(m[1], 10);
+  var tagRe = /\s*(?:\(|\[)?(?:final|end|ro[- ]?sub|sub(?:titrat)?(?:\s+in\s+romana)?|hd|fhd|blu-?ray|bd|v\d+)(?:\)|\])?\s*$/i;
+  var stripped = s.replace(tagRe, '').replace(tagRe, '').trim();
+  var m2 = stripped.match(/(?:\s[-\u2013\u2014]|[:#])\s*0*(\d{1,4})(?:\s*[-\u2013\u2014]\s*\d{1,4})?$/);
+  if (m2) {
+    var n2 = parseInt(m2[1], 10);
+    if (n2 >= 1 && n2 <= 1899) return n2;
+  }
+  var m3 = s.match(/\s[-\u2013\u2014]\s*0*(\d{1,4})\s*[-\u2013\u2014]\s+/);
+  if (m3) {
+    var n3 = parseInt(m3[1], 10);
+    if (n3 >= 1 && n3 <= 1899) return n3;
+  }
+  if (/^[a-z0-9-]+$/i.test(s)) {
+    var slug = s.replace(/-(?:ro-?sub|subtitrat(?:-in-romana)?|final|end|hd|fhd|bd|v\d+)$/i, '').replace(/-(?:ro-?sub|final|end)$/i, '');
+    var m4 = slug.match(/(?:^|-)([a-z0-9]+)-0*(\d{1,4})$/i);
+    if (m4) {
+      var prev = m4[1].toLowerCase();
+      var badPrev = /^(?:season|sezon|sezonul|part|partea|cour|vol|volum|volumul|movie|film|ova|ona|special|arc|capitol|capitolul|chapter|s|p)$/;
+      var n4 = parseInt(m4[2], 10);
+      if (!badPrev.test(prev) && n4 >= 1 && n4 <= 1899) return n4;
+    }
+  }
+  return null;
 }
 
 function fetchCategoryPosts(catId, searchSuffix) {
@@ -449,7 +473,7 @@ function fetchCategoryPosts(catId, searchSuffix) {
   });
 }
 
-function pickPostForEpisode(posts, targetEp, mediaType, catCount) {
+function pickPostForEpisode(posts, targetEp, mediaType, catCount, seasonNum, isFullList) {
   if (!posts || !posts.length) return null;
   if (mediaType === 'movie') {
     for (var i = 0; i < posts.length; i++) {
@@ -458,30 +482,40 @@ function pickPostForEpisode(posts, targetEp, mediaType, catCount) {
     }
     return catCount === 1 ? posts[0] : null;
   }
-
   var exact = null;
   var fallback = null;
+  var byEp = {};
+  var minEp = null;
   for (var j = 0; j < posts.length; j++) {
     var p = posts[j];
     var title = decodeHtml((p.title && p.title.rendered) || '');
     var ep = parseEpisodeNumber(title);
     if (ep === null) ep = parseEpisodeNumber(p.slug || '');
+    if (ep === null) continue;
+    var isRange = /(?:episodul|episode|ep)\s*\.?\s*0*\d+\s*[-\u2013\u2014]\s*0*\d+/i.test(title)
+               || /(?:\s[-\u2013\u2014]|[:#])\s*0*\d+\s*[-\u2013\u2014]\s*0*\d+\s*$/i.test(title);
+    if (ep >= 1 && (minEp === null || ep < minEp)) minEp = ep;
+    if (!isRange && !byEp[ep]) byEp[ep] = p;
     if (ep !== targetEp) continue;
-    var isRange = /(?:episodul|episode|ep)\s*0*\d+\s*[-–]\s*0*\d+/i.test(title);
     if (!isRange && !exact) exact = p;
     else if (!fallback) fallback = p;
   }
-  return exact || fallback;
+  if (exact || fallback) return exact || fallback;
+  if (isFullList && seasonNum > 1 && minEp !== null && minEp >= 6 && targetEp < minEp) {
+    var shifted = minEp + (targetEp - 1);
+    if (byEp[shifted]) return byEp[shifted];
+  }
+  return null;
 }
 
-function findEpisodePost(cat, targetEp, mediaType) {
+function findEpisodePost(cat, targetEp, mediaType, seasonNum) {
   var pad = targetEp < 10 ? ('0' + targetEp) : String(targetEp);
   var firstReq = (cat.count && cat.count <= 100)
     ? fetchCategoryPosts(cat.id, '')
     : fetchCategoryPosts(cat.id, pad);
 
   return firstReq.then(function (posts) {
-    var hit = pickPostForEpisode(posts, targetEp, mediaType, cat.count);
+    var hit = pickPostForEpisode(posts, targetEp, mediaType, cat.count, seasonNum, !!(cat.count && cat.count <= 100));
     if (hit || (cat.count && cat.count <= 100)) return hit;
     return fetchCategoryPosts(cat.id, String(targetEp)).then(function (posts2) {
       return pickPostForEpisode(posts2, targetEp, mediaType, cat.count);
@@ -761,7 +795,7 @@ function fetchPostHtmlFast(postUrl, postId, deadlineTs) {
           try {
             var j = JSON.parse(res.text);
             var rendered = j && j.content && j.content.rendered;
-            if (rendered && typeof rendered === 'string') return { html: rendered, fromApi: true };
+            if (rendered && typeof rendered === 'string' && rendered.replace(/\s+/g, '').length > 40) return { html: rendered, fromApi: true };
           } catch (e) {}
         }
         return fetchPostFullHtml(postUrl, deadlineTs);
@@ -871,7 +905,7 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
         if (!cats.length || done) return [];
         var tryCat = function (idx) {
           if (idx >= cats.length || done || Date.now() >= softDeadline - 400) return Promise.resolve([]);
-          return findEpisodePost(cats[idx], ep, type).then(function (post) {
+          return findEpisodePost(cats[idx], ep, type, season).then(function (post) {
             if (!post || !post.link || done) return tryCat(idx + 1);
             var label = type === 'movie' ? (meta.displayTitle || 'Movie')
               : ((meta.displayTitle || 'Anime') + ' • S' + (season < 10 ? '0' + season : season) + 'E' + (ep < 10 ? '0' + ep : ep));
